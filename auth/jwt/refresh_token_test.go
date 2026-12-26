@@ -156,24 +156,38 @@ func TestDeriveRefreshToken_IsPureAndDeterministic(t *testing.T) {
 	}
 }
 
-// Un byte distinto en cualquiera de los dos da otro sucesor. Cubre el ataque 5 (el mismo id con otro
-// refresh no significa nada) y el 6 (otro id con el mismo refresh no da la sucesora).
+// Un byte distinto en cualquiera de los dos da otro sucesor, en CUALQUIER posición. Cubre el ataque 5
+// (el mismo id con otro refresh no significa nada) y el 6 (otro id con el mismo refresh no da la
+// sucesora).
 func TestDeriveRefreshToken_AnyByteChangesTheResult(t *testing.T) {
 	t.Parallel()
 
 	base, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
 	require.NoError(t, err)
 
-	otherPresented := "rft_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHiA="
-	sameIDOtherRefresh, err := jwt.DeriveRefreshToken(otherPresented, goldenRotationID)
-	require.NoError(t, err)
-	assert.NotEqual(t, base, sameIDOtherRefresh, "ataque 5: el mismo id con otro refresh")
+	// Ataque 5: cada posición del refresh, cambiada, da otro sucesor con el mismo id.
+	for i := range len(goldenPresented) {
+		mutated := []byte(goldenPresented)
+		mutated[i] ^= 0x01
+		derived, err := jwt.DeriveRefreshToken(string(mutated), goldenRotationID)
+		require.NoError(t, err)
+		require.NotEqualf(t, base, derived, "posición %d del refresh", i)
+	}
 
-	otherID := "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9PkA"
-	require.True(t, jwt.ValidRotationID(otherID))
-	sameRefreshOtherID, err := jwt.DeriveRefreshToken(goldenPresented, otherID)
-	require.NoError(t, err)
-	assert.NotEqual(t, base, sameRefreshOtherID, "ataque 6: otro id con el mismo refresh")
+	// Ataque 6: cada posición del id, cambiada por otro carácter del alfabeto, da otro sucesor con
+	// el mismo refresh. La última posición solo admite los caracteres canónicos.
+	for i := range len(goldenRotationID) {
+		replacement := byte('A')
+		if goldenRotationID[i] == 'A' {
+			replacement = 'E'
+		}
+		mutated := []byte(goldenRotationID)
+		mutated[i] = replacement
+		require.Truef(t, jwt.ValidRotationID(string(mutated)), "posición %d: el id cambiado sigue siendo válido", i)
+		derived, err := jwt.DeriveRefreshToken(goldenPresented, string(mutated))
+		require.NoError(t, err)
+		require.NotEqualf(t, base, derived, "posición %d del id", i)
+	}
 
 	seen := map[string]struct{}{base: {}}
 	for range 200 {
@@ -185,6 +199,35 @@ func TestDeriveRefreshToken_AnyByteChangesTheResult(t *testing.T) {
 		require.False(t, dup, "dos ids distintos no pueden dar el mismo sucesor")
 		seen[derived] = struct{}{}
 	}
+}
+
+// Ataques 2 y 2b del ADR-0030, en su parte pura. Dos portadores de la MISMA pareja (el dueño y quien
+// la copió) obtienen la misma sucesora: ahí todavía no se ve nada. En la rotación siguiente cada uno
+// sortea su propio id para esa sucesora, y los dos derivados divergen: el segundo en rotar no coincide
+// con la fila que dejó el primero, y eso es lo que el servidor toma por reuso.
+func TestDeriveRefreshToken_TwoHoldersConvergeThenDiverge(t *testing.T) {
+	t.Parallel()
+
+	owner, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+	thief, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+	require.Equal(t, owner, thief, "la misma pareja da la misma sucesora a los dos")
+
+	ownerID, err := jwt.NewRotationID()
+	require.NoError(t, err)
+	thiefID, err := jwt.NewRotationID()
+	require.NoError(t, err)
+	require.NotEqual(t, ownerID, thiefID)
+
+	ownerNext, err := jwt.DeriveRefreshToken(owner, ownerID)
+	require.NoError(t, err)
+	thiefNext, err := jwt.DeriveRefreshToken(thief, thiefID)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, ownerNext, thiefNext, "con ids propios, la rotación siguiente diverge")
+	assert.NotEqual(t, jwt.HashRefreshToken(ownerNext), jwt.HashRefreshToken(thiefNext))
+	assert.Len(t, ownerNext, 48, "un derivado sirve de refresh presentado en la rotación siguiente")
 }
 
 // Ataque 3 del ADR-0030: si se pudiera derivar sin id (o con uno que no cumple el formato), ladrón y
@@ -247,9 +290,8 @@ func TestDeriveRefreshToken_SecretComesFromTheRefreshNotTheID(t *testing.T) {
 	}
 }
 
-// La entrada del hash no es ambigua: el separador y la longitud fija del id impiden que mover un
-// carácter del refresh al id (o al revés) dé la misma entrada. Se fija además la composición exacta,
-// para que nadie «simplifique» quitando el dominio o los separadores.
+// Fija la composición exacta de la entrada del hash: dominio, separador, refresh completo, separador
+// e id como texto. Está para que nadie «simplifique» quitando el dominio o los separadores.
 func TestDeriveRefreshToken_InputIsDomainSeparated(t *testing.T) {
 	t.Parallel()
 
@@ -314,21 +356,26 @@ func TestValidRotationID(t *testing.T) {
 // 32 bytes». Ninguna se trunca ni se normaliza: se rechaza.
 func invalidRotationIDs() map[string]string {
 	return map[string]string{
-		"vacío":                           "",
-		"corto (42)":                      goldenRotationID[:42],
-		"largo (44)":                      goldenRotationID + "A",
-		"con relleno (44)":                goldenRotationID + "=",
-		"relleno en lugar del último":     goldenRotationID[:42] + "=",
-		"alfabeto estándar (+)":           "+" + goldenRotationID[1:],
-		"alfabeto estándar (/)":           "/" + goldenRotationID[1:],
-		"espacio delante":                 " " + goldenRotationID[1:],
-		"salto de línea dentro":           goldenRotationID[:20] + "\n" + goldenRotationID[21:],
-		"salto de línea al final":         goldenRotationID[:42] + "\n",
-		"byte nulo":                       goldenRotationID[:20] + "\x00" + goldenRotationID[21:],
-		"no ASCII":                        goldenRotationID[:41] + "ñ",
-		"hexadecimal de 32 bytes (64)":    strings.Repeat("ab", 32),
-		"un refresh en lugar del id":      goldenPresented,
-		"bits sobrantes en el último":     goldenRotationID[:42] + "9",
-		"espacios alrededor de uno bueno": " " + goldenRotationID + " ",
+		"vacío":                        "",
+		"corto (42)":                   goldenRotationID[:42],
+		"largo (44)":                   goldenRotationID + "A",
+		"con relleno (44)":             goldenRotationID + "=",
+		"relleno en lugar del último":  goldenRotationID[:42] + "=",
+		"alfabeto estándar (+)":        "+" + goldenRotationID[1:],
+		"alfabeto estándar (/)":        "/" + goldenRotationID[1:],
+		"espacio delante":              " " + goldenRotationID[1:],
+		"salto de línea dentro":        goldenRotationID[:20] + "\n" + goldenRotationID[21:],
+		"salto de línea al final":      goldenRotationID[:42] + "\n",
+		"byte nulo":                    goldenRotationID[:20] + "\x00" + goldenRotationID[21:],
+		"no ASCII":                     goldenRotationID[:41] + "ñ",
+		"hexadecimal de 32 bytes (64)": strings.Repeat("ab", 32),
+		"un refresh en lugar del id":   goldenPresented,
+		"bits sobrantes en el último":  goldenRotationID[:42] + "9",
+		// Los dos siguientes protegen las comprobaciones de longitud: el decodificador de la librería
+		// estándar ignora los saltos de línea, así que sin ellas estas cadenas decodificarían bien.
+		"uno bueno más salto de línea (44)": goldenRotationID + "\n",
+		"42 válidos más salto de línea":     strings.Repeat("A", 42) + "\n",
+		"42 válidos más retorno de carro":   strings.Repeat("A", 42) + "\r",
+		"espacios alrededor de uno bueno":   " " + goldenRotationID + " ",
 	}
 }
