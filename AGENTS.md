@@ -51,7 +51,7 @@ su propio `Makefile`.
   dentro del contenedor `golang:$(GO_VERSION)-bookworm` con el golangci-lint fijado, para reproducir el CI
   sin gastar minutos de Actions).
 - Por módulo: `make -C auth test` / `lint` / `fmt` / `vet` / `release-check`.
-- Toolchain fijado en **`versions.env`** (raíz del repo), la fuente única: hoy `GO_VERSION=1.27.4`,
+- Toolchain fijado en **`versions.env`** (raíz del repo), la fuente única: hoy `GO_VERSION=1.27.5`,
   `GOLANGCI_LINT_VERSION=2.14.0` y `GOVULNCHECK_VERSION=1.9.0` (plan 054 de EduGo). El `Makefile` raíz hace `include versions.env` y
   los workflows lo cargan en `$GITHUB_ENV` antes de `setup-go`; **ninguna versión se escribe a mano en un
   workflow**. La directiva `go` de cada `go.mod` debe coincidir con `GO_VERSION`. Los workflows corren
