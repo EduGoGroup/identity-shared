@@ -96,3 +96,239 @@ func TestHashRefreshToken_IsDeterministic(t *testing.T) {
 	assert.Len(t, hash, 64)
 	assert.Equal(t, strings.ToLower(hash), hash, "hex en minúscula")
 }
+
+// Vector dorado de la derivación (identity ADR-0030, punto 2), calculado FUERA de Go:
+//
+//	printf 'identity-core/refresh-rotation/v1\0%s\0%s' "$PRESENTED" "$ROTATION_ID" \
+//	  | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_'
+//
+// El refresh presentado son los bytes 0x00..0x1f y el id los bytes 0x20..0x3f. Si esta prueba se pone
+// roja, la derivación cambió: cada pareja que un cliente tenga guardada dejaría de repetirse y una
+// respuesta perdida volvería a acabar en reuso. No se toca el vector para que pase.
+const (
+	goldenPresented  = "rft_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+	goldenRotationID = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+	goldenSuccessor  = "rft_HKjFRcS0LKdDDp6omPwgXMS_U0SQ1KjWcSxi7o_umkQ="
+)
+
+func TestDeriveRefreshToken_GoldenVector(t *testing.T) {
+	t.Parallel()
+
+	got, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+	assert.Equal(t, goldenSuccessor, got)
+}
+
+// El derivado no puede distinguirse de uno sorteado: mismo prefijo, misma longitud, mismo alfabeto y
+// mismo relleno. Un refresh sorteado usa base64 URL-safe CON relleno (44 caracteres); el rotation_id
+// va SIN relleno (43). Mezclar las dos codificaciones daría un derivado de 47 caracteres.
+func TestDeriveRefreshToken_LooksLikeAGeneratedOne(t *testing.T) {
+	t.Parallel()
+
+	generated, err := jwt.GenerateRefreshToken(time.Hour)
+	require.NoError(t, err)
+	id, err := jwt.NewRotationID()
+	require.NoError(t, err)
+
+	derived, err := jwt.DeriveRefreshToken(generated.Token, id)
+	require.NoError(t, err)
+
+	assert.Len(t, derived, len(generated.Token), "misma longitud que uno sorteado")
+	assert.Len(t, derived, 48)
+	assert.True(t, strings.HasPrefix(derived, jwt.RefreshTokenPrefix))
+
+	body, err := base64.URLEncoding.Strict().DecodeString(strings.TrimPrefix(derived, jwt.RefreshTokenPrefix))
+	require.NoError(t, err, "el cuerpo decodifica con la misma codificación que uno sorteado")
+	assert.Len(t, body, 32)
+}
+
+// Ataque 9 del ADR-0030: no hay estado. Dos instancias con la misma pareja calculan el mismo sucesor.
+func TestDeriveRefreshToken_IsPureAndDeterministic(t *testing.T) {
+	t.Parallel()
+
+	first, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+
+	for range 50 {
+		again, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+		require.NoError(t, err)
+		require.Equal(t, first, again)
+	}
+}
+
+// Un byte distinto en cualquiera de los dos da otro sucesor. Cubre el ataque 5 (el mismo id con otro
+// refresh no significa nada) y el 6 (otro id con el mismo refresh no da la sucesora).
+func TestDeriveRefreshToken_AnyByteChangesTheResult(t *testing.T) {
+	t.Parallel()
+
+	base, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+
+	otherPresented := "rft_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHiA="
+	sameIDOtherRefresh, err := jwt.DeriveRefreshToken(otherPresented, goldenRotationID)
+	require.NoError(t, err)
+	assert.NotEqual(t, base, sameIDOtherRefresh, "ataque 5: el mismo id con otro refresh")
+
+	otherID := "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9PkA"
+	require.True(t, jwt.ValidRotationID(otherID))
+	sameRefreshOtherID, err := jwt.DeriveRefreshToken(goldenPresented, otherID)
+	require.NoError(t, err)
+	assert.NotEqual(t, base, sameRefreshOtherID, "ataque 6: otro id con el mismo refresh")
+
+	seen := map[string]struct{}{base: {}}
+	for range 200 {
+		id, err := jwt.NewRotationID()
+		require.NoError(t, err)
+		derived, err := jwt.DeriveRefreshToken(goldenPresented, id)
+		require.NoError(t, err)
+		_, dup := seen[derived]
+		require.False(t, dup, "dos ids distintos no pueden dar el mismo sucesor")
+		seen[derived] = struct{}{}
+	}
+}
+
+// Ataque 3 del ADR-0030: si se pudiera derivar sin id (o con uno que no cumple el formato), ladrón y
+// dueño generarían la misma cadena para siempre y el robo no se vería nunca. Sin id válido no hay
+// derivado: ni vacío, ni «por defecto».
+func TestDeriveRefreshToken_NeverDerivesWithoutAValidID(t *testing.T) {
+	t.Parallel()
+
+	for name, id := range invalidRotationIDs() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, err := jwt.DeriveRefreshToken(goldenPresented, id)
+			assert.Empty(t, got, "no debe salir ningún sucesor")
+			assert.ErrorIs(t, err, auth.ErrInvalidInput)
+		})
+	}
+}
+
+func TestDeriveRefreshToken_RejectsEmptyPresented(t *testing.T) {
+	t.Parallel()
+
+	got, err := jwt.DeriveRefreshToken("", goldenRotationID)
+	assert.Empty(t, got)
+	assert.ErrorIs(t, err, auth.ErrInvalidInput)
+}
+
+// Ataque 10 del ADR-0030: quien lee la base ve el SHA-256 del refresh, no el refresh. La derivación
+// entra con el CLARO: con el hash persistido en su lugar sale otro sucesor, así que un volcado de la
+// tabla no permite calcular ninguna sucesora ni conociendo el id.
+func TestDeriveRefreshToken_UsesThePlaintextNotTheStoredHash(t *testing.T) {
+	t.Parallel()
+
+	fromPlaintext, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+
+	fromStoredHash, err := jwt.DeriveRefreshToken(jwt.HashRefreshToken(goldenPresented), goldenRotationID)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, fromPlaintext, fromStoredHash)
+	assert.NotEqual(t, jwt.HashRefreshToken(fromPlaintext), jwt.HashRefreshToken(fromStoredHash))
+}
+
+// Ataque 11 del ADR-0030: un id predecible solo daña a quien lo sortea mal. El secreto del sucesor
+// sale del refresh: con el id conocido y sin el refresh, cada refresh distinto da un sucesor distinto.
+func TestDeriveRefreshToken_SecretComesFromTheRefreshNotTheID(t *testing.T) {
+	t.Parallel()
+
+	predictable := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	require.True(t, jwt.ValidRotationID(predictable))
+
+	seen := map[string]struct{}{}
+	for range 200 {
+		rt, err := jwt.GenerateRefreshToken(time.Hour)
+		require.NoError(t, err)
+		derived, err := jwt.DeriveRefreshToken(rt.Token, predictable)
+		require.NoError(t, err)
+		_, dup := seen[derived]
+		require.False(t, dup)
+		seen[derived] = struct{}{}
+	}
+}
+
+// La entrada del hash no es ambigua: el separador y la longitud fija del id impiden que mover un
+// carácter del refresh al id (o al revés) dé la misma entrada. Se fija además la composición exacta,
+// para que nadie «simplifique» quitando el dominio o los separadores.
+func TestDeriveRefreshToken_InputIsDomainSeparated(t *testing.T) {
+	t.Parallel()
+
+	h := sha256.New()
+	h.Write([]byte("identity-core/refresh-rotation/v1"))
+	h.Write([]byte{0x00})
+	h.Write([]byte(goldenPresented))
+	h.Write([]byte{0x00})
+	h.Write([]byte(goldenRotationID))
+	want := jwt.RefreshTokenPrefix + base64.URLEncoding.EncodeToString(h.Sum(nil))
+
+	got, err := jwt.DeriveRefreshToken(goldenPresented, goldenRotationID)
+	require.NoError(t, err)
+	assert.Equal(t, want, got)
+
+	plain := sha256.Sum256([]byte(goldenPresented + goldenRotationID))
+	assert.NotEqual(t, jwt.RefreshTokenPrefix+base64.URLEncoding.EncodeToString(plain[:]), got,
+		"sin dominio ni separadores sale otra cosa")
+}
+
+func TestNewRotationID_Shape(t *testing.T) {
+	t.Parallel()
+
+	id, err := jwt.NewRotationID()
+	require.NoError(t, err)
+
+	assert.Len(t, id, 43, "43 caracteres de base64url sin relleno")
+	assert.NotContains(t, id, "=")
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	require.NoError(t, err)
+	assert.Len(t, raw, 32, "256 bits")
+	assert.True(t, jwt.ValidRotationID(id))
+}
+
+func TestNewRotationID_IsUniquePerCall(t *testing.T) {
+	t.Parallel()
+
+	seen := map[string]struct{}{}
+	for range 200 {
+		id, err := jwt.NewRotationID()
+		require.NoError(t, err)
+		_, dup := seen[id]
+		require.False(t, dup)
+		seen[id] = struct{}{}
+	}
+}
+
+func TestValidRotationID(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, jwt.ValidRotationID(goldenRotationID))
+
+	for name, id := range invalidRotationIDs() {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.False(t, jwt.ValidRotationID(id))
+		})
+	}
+}
+
+// invalidRotationIDs son las formas que no son «43 caracteres de base64url sin relleno que codifican
+// 32 bytes». Ninguna se trunca ni se normaliza: se rechaza.
+func invalidRotationIDs() map[string]string {
+	return map[string]string{
+		"vacío":                           "",
+		"corto (42)":                      goldenRotationID[:42],
+		"largo (44)":                      goldenRotationID + "A",
+		"con relleno (44)":                goldenRotationID + "=",
+		"relleno en lugar del último":     goldenRotationID[:42] + "=",
+		"alfabeto estándar (+)":           "+" + goldenRotationID[1:],
+		"alfabeto estándar (/)":           "/" + goldenRotationID[1:],
+		"espacio delante":                 " " + goldenRotationID[1:],
+		"salto de línea dentro":           goldenRotationID[:20] + "\n" + goldenRotationID[21:],
+		"salto de línea al final":         goldenRotationID[:42] + "\n",
+		"byte nulo":                       goldenRotationID[:20] + "\x00" + goldenRotationID[21:],
+		"no ASCII":                        goldenRotationID[:41] + "ñ",
+		"hexadecimal de 32 bytes (64)":    strings.Repeat("ab", 32),
+		"un refresh en lugar del id":      goldenPresented,
+		"bits sobrantes en el último":     goldenRotationID[:42] + "9",
+		"espacios alrededor de uno bueno": " " + goldenRotationID + " ",
+	}
+}
