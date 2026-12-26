@@ -5,6 +5,34 @@ y [Versionado Semantico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+Repetir una rotación del refresh (identity ADR-0030, HU-SES.1). Solo añade: lo que ya existía no
+cambia de firma ni de comportamiento.
+
+### Added
+
+- **`jwt.DeriveRefreshToken(presented, rotationID)`**: calcula el refresh sucesor de una rotación que
+  llega con `rotation_id`, en lugar de sortearlo:
+  `"rft_" + base64url(SHA-256("identity-core/refresh-rotation/v1" ‖ 0x00 ‖ presented ‖ 0x00 ‖ rotationID))`.
+  Es pura y sin clave del servidor: la misma pareja da siempre el mismo sucesor, y eso permite que un
+  cliente que perdió la respuesta repita la rotación y reciba la misma sesión. El derivado tiene la
+  forma exacta de uno sorteado (48 caracteres, base64 URL-safe con relleno) y se persiste igual: solo
+  su `HashRefreshToken`. Entra el refresh **en claro y completo**, con el prefijo, y el id **como
+  texto**, sin decodificar; un vector calculado con `openssl` lo fija en las pruebas. Sin id válido
+  devuelve `auth.ErrInvalidInput`: no existe la derivación «solo del refresh».
+- **`jwt.NewRotationID()`**: sortea un `rotation_id`, 32 bytes de `crypto/rand` en base64 URL-safe
+  **sin** relleno (43 caracteres).
+- **`jwt.ValidRotationID(id)`**: valida esa forma exacta. No recorta ni normaliza; rechaza el relleno,
+  el alfabeto estándar y la codificación no canónica (bits sobrantes en el último carácter).
+
+### Changed
+
+- **Go `1.27.4` → `1.27.5`** (directiva `go` del `go.mod`). `govulncheck` medía 4 vulnerabilidades
+  alcanzables de la librería estándar de `go1.27.4` (GO-2026-7052, GO-2026-7051, GO-2026-7049 y
+  GO-2026-7038, en `net/http` y `encoding/json`), corregidas en `go1.27.5`. Los consumidores de esta
+  versión necesitan Go `1.27.5` o `GOTOOLCHAIN=auto`; `identity-api` e `identity-web` ya lo fijan.
+
 ## [0.3.2] - 2026-11-14
 
 Solo toolchain y dependencias (plan 054 de EduGo, homologación de Go). No cambia una línea de código

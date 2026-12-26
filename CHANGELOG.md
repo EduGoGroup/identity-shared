@@ -12,6 +12,11 @@ linter, `Makefile` raíz, scripts y workflows.
 
 ### Changed
 
+- **Toolchain a Go 1.27.5** (`GO_VERSION` en `versions.env` y la directiva `go` de `auth/go.mod`).
+  `make vuln` estaba en rojo en `dev` con `go1.27.4`: 4 vulnerabilidades alcanzables de la librería
+  estándar, corregidas en `go1.27.5`. `identity-api` e `identity-web` ya habían subido. golangci-lint se
+  queda en v2.14.0. Lo libera `auth/v0.4.0`.
+
 - **Plan 054 (EduGo), H.2: `govulncheck` entra en la CI.** Con Dependabot apagado es el único control de
   vulnerabilidades: `GOVULNCHECK_VERSION=1.9.0` en `versions.env`, `make vuln` (incluido en `ci-local` y
   `ci-docker`) y un paso «govulncheck» en el job `Validate` de `ci.yml` que falla si hay una

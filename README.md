@@ -62,7 +62,7 @@ workflows la cargan en `$GITHUB_ENV`. Ninguna versión se escribe a mano en un w
 
 | Pieza | Versión |
 | --- | --- |
-| Go | `1.27.4` (`GO_VERSION`; `go 1.27.4` en cada `go.mod`) |
+| Go | `1.27.5` (`GO_VERSION`; `go 1.27.5` en cada `go.mod`) |
 | golangci-lint | `v2.14.0` (`GOLANGCI_LINT_VERSION`) |
 | govulncheck | `v1.9.0` (`GOVULNCHECK_VERSION`) |
 

@@ -62,6 +62,97 @@ func GenerateRefreshToken(ttl time.Duration) (*RefreshToken, error) {
 	}, nil
 }
 
+// rotationIDLength es la longitud exacta de un rotation_id: los 32 bytes aleatorios en base64 URL-safe
+// SIN relleno. Un refresh lleva la misma cantidad de bytes CON relleno (44 caracteres): son dos
+// codificaciones distintas a propósito, y ninguna de las dos se cambia.
+const rotationIDLength = 43
+
+// rotationIDBytes es la cantidad de bytes aleatorios de un rotation_id: 256 bits.
+const rotationIDBytes = 32
+
+// refreshRotationDomain separa la entrada de la derivación de cualquier otro uso de SHA-256 sobre un
+// refresh, empezando por HashRefreshToken. El sufijo de versión existe para que un cambio de la
+// derivación sea OTRA derivación, no una reinterpretación silenciosa de esta.
+const refreshRotationDomain = "identity-core/refresh-rotation/v1"
+
+// NewRotationID sortea un rotation_id: 32 bytes del generador criptográfico del sistema, en base64
+// URL-safe sin relleno (43 caracteres).
+//
+// El rotation_id acompaña a un refresh desde que el cliente lo guarda (identity ADR-0030, punto 7) y
+// es lo que permite repetir una rotación cuya respuesta se perdió. Se sortea; NUNCA se calcula a
+// partir del refresh ni de una clave: si dos portadores del mismo refresh pudieran llegar al mismo
+// id, se seguirían el uno al otro sin que el robo se viera jamás.
+func NewRotationID() (string, error) {
+	buf := make([]byte, rotationIDBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("no se pudo generar entropía para el rotation_id: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// ValidRotationID dice si `id` tiene la forma exacta de un rotation_id: 43 caracteres de base64
+// URL-safe, sin relleno, que codifican 32 bytes.
+//
+// Es estricta: no recorta espacios, no acepta relleno ni el alfabeto estándar, y rechaza la
+// codificación no canónica (bits sobrantes distintos de cero en el último carácter). Quien valida no
+// trunca ni normaliza: un id que no cumple se rechaza entero, porque dos escrituras del «mismo» id
+// darían dos sucesores distintos.
+func ValidRotationID(id string) bool {
+	if len(id) != rotationIDLength {
+		return false
+	}
+	// La longitud ya se comprobó sobre la cadena cruda: el decodificador de la librería estándar
+	// ignora `\r` y `\n`, así que una cadena de 43 bytes con un salto de línea decodifica menos de
+	// 32 bytes y cae en la comparación de abajo.
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(id)
+	if err != nil {
+		return false
+	}
+	return len(raw) == rotationIDBytes
+}
+
+// DeriveRefreshToken calcula el refresh sucesor de una rotación que llega con rotation_id (identity
+// ADR-0030, punto 2):
+//
+//	sucesor = "rft_" + base64url( SHA-256( dominio ‖ 0x00 ‖ presented ‖ 0x00 ‖ rotationID ) )
+//
+// Es pura y determinista: la misma pareja da siempre el mismo sucesor, en cualquier proceso y sin
+// clave del servidor. Eso es lo que permite repetir una rotación: quien vuelve con la misma pareja
+// recibe la misma sesión, y el servidor lo comprueba comparando el hash del derivado con el de la
+// fila sucesora.
+//
+// El resultado tiene exactamente la forma de un refresh sorteado por GenerateRefreshToken —mismo
+// prefijo, misma codificación con relleno, 48 caracteres— y se persiste igual: solo su
+// HashRefreshToken.
+//
+// Qué entra al hash, y no se cambia: `presented` es la cadena COMPLETA que presentó el cliente, con
+// RefreshTokenPrefix incluido, y `rotationID` es el texto tal como llegó, sin decodificar. Los dos
+// separadores y la longitud fija del id hacen que la entrada no sea ambigua.
+//
+// `presented` es el refresh EN CLARO, nunca su hash: el secreto del sucesor sale de ahí, y por eso un
+// volcado de la tabla de sesiones no permite calcular ninguna sucesora.
+//
+// Devuelve un error que envuelve auth.ErrInvalidInput si `presented` está vacío o si `rotationID` no
+// cumple ValidRotationID. No hay derivación sin id: derivar solo del refresh haría que ladrón y dueño
+// generasen la misma cadena para siempre.
+func DeriveRefreshToken(presented, rotationID string) (string, error) {
+	if presented == "" {
+		return "", fmt.Errorf("%w: el refresh presentado no puede estar vacío", auth.ErrInvalidInput)
+	}
+	if !ValidRotationID(rotationID) {
+		return "", fmt.Errorf("%w: el rotation_id no tiene el formato esperado", auth.ErrInvalidInput)
+	}
+
+	h := sha256.New()
+	h.Write([]byte(refreshRotationDomain))
+	h.Write([]byte{0x00})
+	h.Write([]byte(presented))
+	h.Write([]byte{0x00})
+	h.Write([]byte(rotationID))
+
+	return RefreshTokenPrefix + base64.URLEncoding.EncodeToString(h.Sum(nil)), nil
+}
+
 // HashRefreshToken devuelve el SHA-256 del token en hexadecimal minúscula. Es pura y determinista:
 // la misma entrada da siempre la misma salida, y es la única forma correcta de buscar un refresh
 // token presentado por un cliente dentro del almacén.
