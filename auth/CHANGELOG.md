@@ -5,6 +5,8 @@ y [Versionado Semantico](https://semver.org/lang/es/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 Repetir una rotación del refresh (identity ADR-0030, HU-SES.1). Solo añade: lo que ya existía no
 cambia de firma ni de comportamiento.
 
